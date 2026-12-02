@@ -57,6 +57,8 @@ func (m *MultiLimiter) Add(opts *Options) error {
 	// ok is true if key already exists
 	_, ok := m.limiters.LoadOrStore(opts.Key, rlimiter)
 	if ok {
+		// The key already has a limiter: stop the unused one so its worker goroutine exits.
+		rlimiter.Stop()
 		return errkit.Wrapf(ErrKeyAlreadyExists, "key: %v", opts.Key)
 	}
 	return nil
