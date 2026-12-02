@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,9 @@ import (
 
 	"golang.org/x/time/rate"
 )
+
+// ErrLimiterStopped is returned by TakeContext when the limiter stopped before a token was taken.
+var ErrLimiterStopped = errors.New("limiter stopped")
 
 // Limiter allows a burst of request during the defined duration
 //
@@ -26,15 +30,15 @@ type Limiter struct {
 	strategy  Strategy
 
 	// maxCount is the number of tokens granted per interval. It is atomic so
-	// GetLimit/SetLimit stay lock-free.
+	// reads and non-zero updates do not need to acquire mu.
 	maxCount atomic.Uint32
 	interval time.Duration
 
-	// mu guards the fixed-window state (count, next, interval) for the None
-	// strategy. The critical section is only a few field operations.
-	mu    sync.Mutex
-	count uint32    // tokens remaining in the current window
-	next  time.Time // end of the current window (when count refills)
+	// mu guards the fixed-window state for the None strategy.
+	mu      sync.Mutex
+	count   uint32        // tokens remaining in the current window
+	next    time.Time     // end of the current window (when count refills)
+	changed chan struct{} // closed when waiters need to recalculate their wait
 
 	ctx context.Context
 	// done is closed by Stop to release any waiter blocked in Take.
@@ -72,12 +76,14 @@ func (limiter *Limiter) initUnlimitedBucket() *Limiter {
 	return u.finite
 }
 
-// Take one token from the bucket.
+// Take one token from the bucket. Take also returns once the limiter stops;
+// use TakeContext to tell that return from a token.
 func (limiter *Limiter) Take() {
 	_ = limiter.TakeContext(context.Background())
 }
 
-// TakeContext takes one token from the bucket or returns when ctx is canceled.
+// TakeContext takes one token from the bucket, returns ErrLimiterStopped once the
+// limiter stops, or returns when ctx is canceled.
 func (limiter *Limiter) TakeContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -92,12 +98,14 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 
 		return nil
 	}
-	// A limit of 0 means unlimited, as with NewUnlimited.
-	if limiter.maxCount.Load() == 0 {
-		return nil
-	}
-
 	if limiter.strategy == LeakyBucket {
+		// A limit of 0 means unlimited, as with NewUnlimited.
+		if limiter.maxCount.Load() == 0 {
+			return nil
+		}
+		if limiter.ctx.Err() != nil {
+			return ErrLimiterStopped
+		}
 		waitCtx, cancel := context.WithCancel(ctx)
 		stopWait := context.AfterFunc(limiter.ctx, cancel)
 		defer func() {
@@ -109,15 +117,37 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 				return context.Cause(ctx)
 			}
 			if limiter.ctx.Err() != nil {
-				return nil
+				return ErrLimiterStopped
 			}
 			return err
 		}
 		return nil
 	}
 
+	var limiterDone <-chan struct{}
+	if limiter.ctx != nil {
+		limiterDone = limiter.ctx.Done()
+	}
+	callerDone := ctx.Done()
 	for {
 		limiter.mu.Lock()
+		maxCount := limiter.maxCount.Load()
+		if maxCount == 0 {
+			limiter.mu.Unlock()
+			return nil
+		}
+		select {
+		case <-callerDone:
+			limiter.mu.Unlock()
+			return context.Cause(ctx)
+		case <-limiterDone:
+			limiter.mu.Unlock()
+			return ErrLimiterStopped
+		case <-limiter.done:
+			limiter.mu.Unlock()
+			return ErrLimiterStopped
+		default:
+		}
 		now := time.Now()
 		switch {
 		case limiter.next.IsZero():
@@ -127,7 +157,7 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 			// one or more windows elapsed, refill to the cap. Advance from the
 			// previous boundary to avoid drift, snapping forward if the limiter
 			// sat idle for longer than a full window.
-			limiter.count = limiter.maxCount.Load()
+			limiter.count = maxCount
 			limiter.next = limiter.next.Add(limiter.interval)
 			if now.After(limiter.next) {
 				limiter.next = now.Add(limiter.interval)
@@ -139,27 +169,29 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 			return nil
 		}
 		wait := time.Until(limiter.next)
+		if limiter.changed == nil {
+			limiter.changed = make(chan struct{})
+		}
+		changed := limiter.changed
 		limiter.mu.Unlock()
 
 		if wait <= 0 {
 			continue
 		}
 		timer := time.NewTimer(wait)
-		var limiterDone <-chan struct{}
-		if limiter.ctx != nil {
-			limiterDone = limiter.ctx.Done()
-		}
 		select {
 		case <-timer.C:
-		case <-ctx.Done():
+		case <-changed:
+			timer.Stop()
+		case <-callerDone:
 			timer.Stop()
 			return context.Cause(ctx)
 		case <-limiterDone:
 			timer.Stop()
-			return nil
+			return ErrLimiterStopped
 		case <-limiter.done:
 			timer.Stop()
-			return nil
+			return ErrLimiterStopped
 		}
 	}
 }
@@ -216,6 +248,10 @@ func (limiter *Limiter) SetLimit(max uint) {
 	if limiter.strategy == LeakyBucket {
 		limiter.leakyBucketLimiter.SetLimit(leakyBucketRate(max, limiter.interval))
 		limiter.leakyBucketLimiter.SetBurst(int(max))
+	} else if uint32(max) == 0 {
+		limiter.mu.Lock()
+		limiter.wakeWaiters()
+		limiter.mu.Unlock()
 	}
 }
 
@@ -249,7 +285,16 @@ func (limiter *Limiter) SetDuration(d time.Duration) {
 	limiter.mu.Lock()
 	limiter.interval = d
 	limiter.next = time.Now().Add(d)
+	limiter.wakeWaiters()
 	limiter.mu.Unlock()
+}
+
+// wakeWaiters is called with mu held.
+func (limiter *Limiter) wakeWaiters() {
+	if limiter.changed != nil {
+		close(limiter.changed)
+		limiter.changed = nil
+	}
 }
 
 // Stop the rate limiter releasing any waiter blocked in Take
