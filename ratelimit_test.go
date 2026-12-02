@@ -194,6 +194,42 @@ func TestTakeContextAfterStop(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 }
 
+func TestEmptyBucketStopUnblocksWaiters(t *testing.T) {
+	t.Run("Stop", func(t *testing.T) {
+		limiter := New(context.Background(), 1, time.Hour)
+		limiter.Take()
+
+		result := make(chan error, 1)
+		go func() { result <- limiter.TakeContext(context.Background()) }()
+		limiter.Stop()
+
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, ErrLimiterStopped)
+		case <-time.After(time.Second):
+			t.Fatal("TakeContext waited for the next refill after Stop")
+		}
+	})
+
+	t.Run("context cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		limiter := New(ctx, 1, time.Hour)
+		t.Cleanup(limiter.Stop)
+		limiter.Take()
+
+		result := make(chan error, 1)
+		go func() { result <- limiter.TakeContext(context.Background()) }()
+		cancel()
+
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, ErrLimiterStopped)
+		case <-time.After(time.Second):
+			t.Fatal("TakeContext waited for the next refill after the limiter context was canceled")
+		}
+	})
+}
+
 func TestLeakyBucketTakeContextAfterStop(t *testing.T) {
 	limiter := NewLeakyBucket(context.Background(), 1, time.Hour)
 	limiter.Take()
