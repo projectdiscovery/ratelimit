@@ -64,8 +64,17 @@ func (limiter *Limiter) run(ctx context.Context) {
 	defer close(limiter.tokens)
 	for {
 		if limiter.count.Load() == 0 {
-			<-limiter.ticker.C
-			limiter.count.Store(limiter.maxCount.Load())
+			// Wait for the refill, but stop right away if the limiter stops meanwhile.
+			select {
+			case <-ctx.Done():
+				limiter.ticker.Stop()
+				return
+			case <-limiter.ctx.Done():
+				limiter.ticker.Stop()
+				return
+			case <-limiter.ticker.C:
+				limiter.count.Store(limiter.maxCount.Load())
+			}
 		}
 
 		select {
