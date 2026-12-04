@@ -2,6 +2,7 @@ package ratelimit_test
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -80,4 +81,22 @@ func TestAdaptiveLimit(t *testing.T) {
 	wg.Wait()
 
 	require.WithinDuration(t, start.Add(expectedDuration), time.Now(), time.Second)
+}
+
+func TestMultiLimiterAddExistingKeyStopsUnusedLimiter(t *testing.T) {
+	opts := &ratelimit.Options{Key: "default", MaxCount: 1, Duration: time.Hour}
+	limiter, err := ratelimit.NewMultiLimiter(context.Background(), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { limiter.Stop() })
+
+	before := runtime.NumGoroutine()
+	for i := 0; i < 50; i++ {
+		require.ErrorIs(t, limiter.Add(opts), ratelimit.ErrKeyAlreadyExists)
+	}
+	// Poll by hand: require.Eventually runs its condition in another goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.LessOrEqual(t, runtime.NumGoroutine(), before, "Add left a worker goroutine running for each rejected limiter")
 }
