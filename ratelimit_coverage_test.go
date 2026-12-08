@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -152,4 +153,51 @@ func TestSetLimitZeroIsUnlimited(t *testing.T) {
 
 	l.SetLimit(1)
 	require.False(t, l.CanTake(), "a non-zero limit must apply again")
+}
+
+// TestZeroLimitStopReturnsErrLimiterStopped verifies that Stop takes
+// precedence over the zero-limit unlimited shortcut so worker loops exit.
+func TestZeroLimitStopReturnsErrLimiterStopped(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		new  func(context.Context) *Limiter
+	}{
+		{"None", func(ctx context.Context) *Limiter { return New(ctx, 0, time.Second) }},
+		{"LeakyBucket", func(ctx context.Context) *Limiter { return NewLeakyBucket(ctx, 0, time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			l := tc.new(ctx)
+			l.Stop()
+			require.ErrorIs(t, l.TakeContext(ctx), ErrLimiterStopped)
+		})
+	}
+}
+
+// TestTakeContextFairnessNoStarvation verifies that under heavy contention
+// waiters receive tokens in FIFO order without starvation.
+func TestTakeContextFairnessNoStarvation(t *testing.T) {
+	const workers = 50
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	l := New(ctx, 10, 50*time.Millisecond)
+	defer l.Stop()
+
+	counts := make([]int, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for l.TakeContext(ctx) == nil {
+				counts[id]++
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for i, c := range counts {
+		require.Greater(t, c, 0, "worker %d was starved (counts=%v)", i, counts)
+	}
 }

@@ -36,9 +36,10 @@ type Limiter struct {
 
 	// mu guards the fixed-window state for the None strategy.
 	mu      sync.Mutex
-	count   uint32        // tokens remaining in the current window
-	next    time.Time     // end of the current window (when count refills)
-	changed chan struct{} // closed when waiters need to recalculate their wait
+	count   uint32          // tokens remaining in the current window
+	next    time.Time       // end of the current window (when count refills)
+	changed chan struct{}   // closed when waiters need to recalculate their wait
+	waiters []chan struct{} // FIFO queue of blocked callers waiting for a token
 
 	ctx context.Context
 	// done is closed by Stop to release any waiter blocked in Take.
@@ -99,12 +100,12 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 		return nil
 	}
 	if limiter.strategy == LeakyBucket {
+		if limiter.ctx.Err() != nil {
+			return ErrLimiterStopped
+		}
 		// A limit of 0 means unlimited, as with NewUnlimited.
 		if limiter.maxCount.Load() == 0 {
 			return nil
-		}
-		if limiter.ctx.Err() != nil {
-			return ErrLimiterStopped
 		}
 		waitCtx, cancel := context.WithCancel(ctx)
 		stopWait := context.AfterFunc(limiter.ctx, cancel)
@@ -129,24 +130,37 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 		limiterDone = limiter.ctx.Done()
 	}
 	callerDone := ctx.Done()
+	var myWaiter chan struct{}
 	for {
 		limiter.mu.Lock()
-		maxCount := limiter.maxCount.Load()
-		if maxCount == 0 {
-			limiter.mu.Unlock()
-			return nil
+		if myWaiter != nil {
+			select {
+			case <-myWaiter:
+				limiter.mu.Unlock()
+				return nil
+			default:
+			}
 		}
 		select {
 		case <-callerDone:
+			limiter.cancelWaiterLocked(myWaiter)
 			limiter.mu.Unlock()
 			return context.Cause(ctx)
 		case <-limiterDone:
+			limiter.cancelWaiterLocked(myWaiter)
 			limiter.mu.Unlock()
 			return ErrLimiterStopped
 		case <-limiter.done:
+			limiter.cancelWaiterLocked(myWaiter)
 			limiter.mu.Unlock()
 			return ErrLimiterStopped
 		default:
+		}
+		maxCount := limiter.maxCount.Load()
+		if maxCount == 0 {
+			limiter.cancelWaiterLocked(myWaiter)
+			limiter.mu.Unlock()
+			return nil
 		}
 		now := time.Now()
 		switch {
@@ -162,12 +176,24 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 			if now.After(limiter.next) {
 				limiter.next = now.Add(limiter.interval)
 			}
+			limiter.dispatchWaitersLocked()
 		}
-		if limiter.count > 0 {
+		if myWaiter != nil {
+			select {
+			case <-myWaiter:
+				limiter.mu.Unlock()
+				return nil
+			default:
+			}
+		} else if len(limiter.waiters) == 0 && limiter.count > 0 {
 			limiter.count--
 			limiter.mu.Unlock()
 			return nil
+		} else {
+			myWaiter = make(chan struct{}, 1)
+			limiter.waiters = append(limiter.waiters, myWaiter)
 		}
+		isHead := len(limiter.waiters) > 0 && limiter.waiters[0] == myWaiter
 		wait := time.Until(limiter.next)
 		if limiter.changed == nil {
 			limiter.changed = make(chan struct{})
@@ -175,23 +201,106 @@ func (limiter *Limiter) TakeContext(ctx context.Context) error {
 		changed := limiter.changed
 		limiter.mu.Unlock()
 
-		if wait <= 0 {
-			continue
+		if isHead {
+			if wait <= 0 {
+				continue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-myWaiter:
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			case <-changed:
+				timer.Stop()
+			case <-callerDone:
+				timer.Stop()
+				limiter.cancelWaiter(myWaiter)
+				return context.Cause(ctx)
+			case <-limiterDone:
+				timer.Stop()
+				limiter.cancelWaiter(myWaiter)
+				return ErrLimiterStopped
+			case <-limiter.done:
+				timer.Stop()
+				limiter.cancelWaiter(myWaiter)
+				return ErrLimiterStopped
+			}
+		} else {
+			select {
+			case <-myWaiter:
+				return nil
+			case <-changed:
+			case <-callerDone:
+				limiter.cancelWaiter(myWaiter)
+				return context.Cause(ctx)
+			case <-limiterDone:
+				limiter.cancelWaiter(myWaiter)
+				return ErrLimiterStopped
+			case <-limiter.done:
+				limiter.cancelWaiter(myWaiter)
+				return ErrLimiterStopped
+			}
 		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-timer.C:
-		case <-changed:
-			timer.Stop()
-		case <-callerDone:
-			timer.Stop()
-			return context.Cause(ctx)
-		case <-limiterDone:
-			timer.Stop()
-			return ErrLimiterStopped
-		case <-limiter.done:
-			timer.Stop()
-			return ErrLimiterStopped
+	}
+}
+
+// dispatchWaitersLocked hands out available tokens to queued waiters in FIFO
+// order. Called with mu held.
+func (limiter *Limiter) dispatchWaitersLocked() {
+	dispatched := false
+	for limiter.count > 0 && len(limiter.waiters) > 0 {
+		w := limiter.waiters[0]
+		limiter.waiters[0] = nil
+		limiter.waiters = limiter.waiters[1:]
+		limiter.count--
+		w <- struct{}{}
+		dispatched = true
+	}
+	if len(limiter.waiters) == 0 {
+		limiter.waiters = nil
+	} else if dispatched {
+		// The head waiter changed; wake remaining waiters so the new head arms
+		// the timer for the next window.
+		limiter.wakeWaiters()
+	}
+}
+
+func (limiter *Limiter) cancelWaiter(w chan struct{}) {
+	if w == nil {
+		return
+	}
+	limiter.mu.Lock()
+	limiter.cancelWaiterLocked(w)
+	limiter.mu.Unlock()
+}
+
+// cancelWaiterLocked removes w from the waiter queue if present, or returns a
+// raced token back to the bucket. Called with mu held.
+func (limiter *Limiter) cancelWaiterLocked(w chan struct{}) {
+	if w == nil {
+		return
+	}
+	select {
+	case <-w:
+		// A token was handed to us concurrently with cancellation; return it
+		// so it isn't lost.
+		limiter.count++
+		limiter.dispatchWaitersLocked()
+		return
+	default:
+	}
+	for i, waiter := range limiter.waiters {
+		if waiter == w {
+			copy(limiter.waiters[i:], limiter.waiters[i+1:])
+			limiter.waiters[len(limiter.waiters)-1] = nil
+			limiter.waiters = limiter.waiters[:len(limiter.waiters)-1]
+			if len(limiter.waiters) == 0 {
+				limiter.waiters = nil
+			} else if i == 0 {
+				limiter.wakeWaiters()
+			}
+			return
 		}
 	}
 }
