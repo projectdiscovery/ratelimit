@@ -23,6 +23,9 @@ type Options struct {
 
 // Validate given MultiLimiter Options
 func (o *Options) Validate() error {
+	if o == nil {
+		return errkit.New("multilimiter: options required")
+	}
 	if !o.IsUnlimited {
 		if o.Key == "" {
 			return errkit.New("multilimiter: empty keys not allowed")
@@ -102,20 +105,26 @@ func (m *MultiLimiter) AddAndTake(opts *Options) {
 	_ = m.Take(opts.Key)
 }
 
-// Stop internal limiters with defined keys or all if no key is provided
+// Stop internal limiters with defined keys or all if no key is provided.
+// Stopped keys are removed from the map, as in AutoLimiter.Stop: a later Add
+// recreates the key, and Take reports ErrKeyMissing instead of silently
+// passing through a stopped bucket.
 func (m *MultiLimiter) Stop(keys ...string) {
 	if len(keys) == 0 {
 		m.limiters.Range(func(key, value any) bool {
 			if limiter, ok := value.(*Limiter); ok {
 				limiter.Stop()
+				m.limiters.Delete(key)
 			}
 			return true
 		})
 		return
 	}
 	for _, v := range keys {
-		if limiter, err := m.get(v); err == nil {
-			limiter.Stop()
+		if val, ok := m.limiters.LoadAndDelete(v); ok {
+			if limiter, ok := val.(*Limiter); ok {
+				limiter.Stop()
+			}
 		}
 	}
 }

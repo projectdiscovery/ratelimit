@@ -355,7 +355,10 @@ func (limiter *Limiter) SetLimit(max uint) {
 
 	limiter.maxCount.Store(uint32(max))
 	if limiter.strategy == LeakyBucket {
-		limiter.leakyBucketLimiter.SetLimit(leakyBucketRate(max, limiter.interval))
+		limiter.mu.Lock()
+		interval := limiter.interval
+		limiter.mu.Unlock()
+		limiter.leakyBucketLimiter.SetLimit(leakyBucketRate(max, interval))
 		limiter.leakyBucketLimiter.SetBurst(int(max))
 	} else if uint32(max) == 0 {
 		limiter.mu.Lock()
@@ -384,7 +387,9 @@ func (limiter *Limiter) SetDuration(d time.Duration) {
 	}
 
 	if limiter.strategy == LeakyBucket {
+		limiter.mu.Lock()
 		limiter.interval = d
+		limiter.mu.Unlock()
 		limiter.leakyBucketLimiter.SetLimit(leakyBucketRate(limiter.GetLimit(), d))
 		return
 	}

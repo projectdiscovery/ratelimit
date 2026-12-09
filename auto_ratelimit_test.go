@@ -325,7 +325,8 @@ func TestAutoLimiterCreateOrDefault(t *testing.T) {
 	limiter := NewAutoLimiter(ctx, WithDuration(time.Second), WithMaxCount(10))
 
 	// Test creating with defaults for new key
-	newLimiter := limiter.createOrDefault("newkey")
+	newLimiter, err := limiter.createOrDefault("newkey")
+	require.NoError(t, err)
 	require.NotNil(t, newLimiter)
 	require.True(t, newLimiter.CanTake())
 
@@ -334,7 +335,8 @@ func TestAutoLimiterCreateOrDefault(t *testing.T) {
 	limiter.Stop("custom")
 
 	// Should recreate with custom options, not defaults
-	recreated := limiter.createOrDefault("custom")
+	recreated, err := limiter.createOrDefault("custom")
+	require.NoError(t, err)
 	require.NotNil(t, recreated)
 
 	// Should be able to take 5 tokens (custom limit), not 10 (default)

@@ -144,7 +144,10 @@ func (e *AutoLimiter) TakeContext(ctx context.Context, key string) error {
 	limiter, err := e.get(key)
 	if err != nil {
 		// Key doesn't exist, create it with default settings
-		limiter = e.createOrDefault(key)
+		limiter, err = e.createOrDefault(key)
+		if err != nil {
+			return err
+		}
 	}
 	return limiter.TakeContext(ctx)
 }
@@ -252,13 +255,13 @@ func (e *AutoLimiter) store(key string, limiter *Limiter) *Limiter {
 }
 
 // createOrDefault creates a new limiter with default settings
-func (e *AutoLimiter) createOrDefault(key string) *Limiter {
+func (e *AutoLimiter) createOrDefault(key string) (*Limiter, error) {
 	// First check if we have stored custom options for this key
 	if optsVal, exists := e.options.Load(key); exists {
 		if _, ok := optsVal.(*internalOptions); ok {
 			// Recreate with stored custom options
 			if limiter, err := e.recreateLimiter(key); err == nil {
-				return limiter
+				return limiter, nil
 			}
 			// If recreation fails, fall back to defaults
 		}
@@ -269,13 +272,19 @@ func (e *AutoLimiter) createOrDefault(key string) *Limiter {
 	if e.defaultOptions.IsUnlimited {
 		limiter = NewUnlimited(e.ctx)
 	} else {
+		// New panics on a non-positive duration, so without WithMaxCount and
+		// WithDuration the defaults cannot build a bucket; refuse instead of
+		// panicking on the first Take of a missing key
+		if e.defaultOptions.MaxCount == 0 || e.defaultOptions.Duration <= 0 {
+			return nil, errors.New("ratelimit: auto creation requires WithMaxCount and WithDuration defaults, or WithUnlimited")
+		}
 		limiter = New(e.ctx, e.defaultOptions.MaxCount, e.defaultOptions.Duration)
 	}
 
 	// Note: We don't store options for default limiters since they can be recreated
 	// Only custom limiters (added via Add() or SetRate()) get their options stored
 
-	return e.store(key, limiter)
+	return e.store(key, limiter), nil
 }
 
 // AddAndTake adds a key with custom settings if not present and then takes a token
