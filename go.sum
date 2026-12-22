@@ -1,7 +1,7 @@
 github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
 github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
-github.com/projectdiscovery/utils v0.12.1 h1:rlvUSrG3YGeTDna1hPjjUOHNzZkcCbJSv7PsqAl3UGc=
-github.com/projectdiscovery/utils v0.12.1/go.mod h1:kQcLalb3gw2squQOAVCwjgNcytSQxFTPD960Sb5xF1k=
+github.com/projectdiscovery/utils v0.12.2 h1:1QQdKgJn2MZ7qp4Liry9mfK4fsAj6uP55NCTBohg9q8=
+github.com/projectdiscovery/utils v0.12.2/go.mod h1:Ak/wyTMnCloIX4p5LWiIBuQH9ZKaxrqPNnbeNlXoQOw=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=
