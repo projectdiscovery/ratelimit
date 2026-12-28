@@ -344,7 +344,7 @@ func (limiter *Limiter) SetLimit(max uint) {
 		limiter.unlimited.mu.Lock()
 		defer limiter.unlimited.mu.Unlock()
 
-		limiter.maxCount.Store(uint32(max))
+		limiter.maxCount.Store(clampLimit(max))
 
 		if finite := limiter.initUnlimitedBucket(); finite != nil {
 			finite.SetLimit(max)
@@ -353,14 +353,14 @@ func (limiter *Limiter) SetLimit(max uint) {
 		return
 	}
 
-	limiter.maxCount.Store(uint32(max))
+	limiter.maxCount.Store(clampLimit(max))
 	if limiter.strategy == LeakyBucket {
 		limiter.mu.Lock()
 		interval := limiter.interval
 		limiter.mu.Unlock()
 		limiter.leakyBucketLimiter.SetLimit(leakyBucketRate(max, interval))
 		limiter.leakyBucketLimiter.SetBurst(int(max))
-	} else if uint32(max) == 0 {
+	} else if max == 0 {
 		limiter.mu.Lock()
 		limiter.wakeWaiters()
 		limiter.mu.Unlock()
@@ -453,8 +453,8 @@ func New(ctx context.Context, max uint, duration time.Duration) *Limiter {
 		done:     make(chan struct{}),
 	}
 
-	limiter.maxCount.Store(uint32(max))
-	limiter.count = uint32(max)
+	limiter.maxCount.Store(clampLimit(max))
+	limiter.count = clampLimit(max)
 	limiter.next = time.Now().Add(duration)
 	return limiter
 }
@@ -486,10 +486,19 @@ func NewLeakyBucket(ctx context.Context, max uint, duration time.Duration) *Limi
 		cancelFunc:         cancel,
 	}
 
-	limiter.maxCount.Store(uint32(max))
+	limiter.maxCount.Store(clampLimit(max))
 	limiter.interval = duration
 
 	return limiter
+}
+
+// clampLimit converts a limit to the uint32 the bucket counts in. Limits above
+// math.MaxUint32 are capped instead of wrapping around to a small value or 0.
+func clampLimit(max uint) uint32 {
+	if uint64(max) > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(max)
 }
 
 func leakyBucketRate(max uint, duration time.Duration) rate.Limit {
