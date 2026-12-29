@@ -83,7 +83,9 @@ func TestLimitAboveMaxUint32IsCapped(t *testing.T) {
 	if uint64(^uint(0)) <= math.MaxUint32 {
 		t.Skip("uint cannot hold a limit above math.MaxUint32")
 	}
-	max := uint(uint64(math.MaxUint32) + 2) // wraps to 1 when truncated to uint32
+	// Convert through a variable: a constant above math.MaxUint32 cannot convert to a 32-bit uint.
+	above := uint64(math.MaxUint32) + 2
+	max := uint(above) // wraps to 1 when truncated to uint32
 
 	limiter := New(context.Background(), max, time.Hour)
 	defer limiter.Stop()
